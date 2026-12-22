@@ -5,7 +5,7 @@ version = 4
 [[package]]
 name = "buildc-plugin"
 version = "0.1.0"
-source = "git+https://github.com/buildc-org/common?rev=7c082fe707cd23d667a426882ab793c1914d750f#7c082fe707cd23d667a426882ab793c1914d750f"
+source = "git+https://github.com/buildc-org/common?rev=75585457e1933fd808f87d23b46f9fb1a29fbec1#75585457e1933fd808f87d23b46f9fb1a29fbec1"
 dependencies = [
  "libc",
  "serde",
@@ -32,7 +32,7 @@ checksum = "4566d79b1fa17cb1520b5ec00f8d8865b2121b8e2e27a6ebbac504f45d86eb36"
 
 [[package]]
 name = "plugin-disk-bootc"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "plugin-disk-common",
 ]
@@ -40,7 +40,7 @@ dependencies = [
 [[package]]
 name = "plugin-disk-common"
 version = "0.1.0"
-source = "git+https://github.com/buildc-org/plugin-disk-common?rev=f273a5b3cf0033f3149d8f0ac7c14fe6b77b6591#f273a5b3cf0033f3149d8f0ac7c14fe6b77b6591"
+source = "git+https://github.com/buildc-org/plugin-disk-common?rev=e9cd2508415f54eaf52d070d2877028114176f48#e9cd2508415f54eaf52d070d2877028114176f48"
 dependencies = [
  "buildc-plugin",
 ]

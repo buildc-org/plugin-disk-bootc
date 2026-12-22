@@ -1,7 +1,9 @@
 use plugin_disk_common::{Error, Kind, Request, Runner, Ui};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
+use std::sync::OnceLock;
+use std::time::{Duration, Instant};
 
 const RENDERER: &str = "/usr/libexec/grub-menu-from-bls";
 const NO_RENDERER: i32 = 3;
@@ -16,6 +18,7 @@ const SMALLEST_GIB: u64 = 20;
 pub(crate) struct Changes {
     raw: PathBuf,
     part: PathBuf,
+    container: &'static str,
 }
 
 impl Changes {
@@ -24,10 +27,27 @@ impl Changes {
         Self {
             raw: dir.join(RAW),
             part: dir.join(format!("disk.{}.part", request.kind.name())),
+            container: container(),
         }
     }
 
     pub(crate) fn undo(&self) {
+        match plugin_disk_common::image_store() {
+            Ok(store) => {
+                let removal = store_podman(&store)
+                    .args(["rm", "--force", "--ignore", "--time", "0", self.container])
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .spawn();
+                match removal {
+                    Ok(child) => removed_in_time(child, self.container),
+                    Err(err) => {
+                        eprintln!("disk: podman rm {} did not start: {err}", self.container)
+                    }
+                }
+            }
+            Err(err) => eprintln!("disk: {} may still run: {err}", self.container),
+        }
         let boot = Path::new(TARGET_ROOT).join("boot");
         let mounted = Command::new("mountpoint")
             .arg("-q")
@@ -60,6 +80,47 @@ impl Changes {
         }
         report_removal(Path::new(OCI_LAYOUT), fs::remove_dir_all(OCI_LAYOUT));
     }
+}
+
+/// The container removal waits at most this long. The rest of the undo then finishes inside the plugin library's cancel limit.
+const REMOVAL: Duration = Duration::from_secs(1);
+
+fn removed_in_time(mut child: Child, container: &str) {
+    let started = Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) if status.success() => return,
+            Ok(Some(status)) => {
+                return eprintln!("disk: podman rm {container} failed with {status}")
+            }
+            Ok(None) if started.elapsed() < REMOVAL => {
+                std::thread::sleep(Duration::from_millis(50))
+            }
+            Ok(None) => {
+                if let Err(err) = child.kill().and_then(|()| child.wait().map(drop)) {
+                    eprintln!("disk: could not stop podman rm {container}: {err}");
+                }
+                return eprintln!("disk: podman rm {container} did not end within {REMOVAL:?}");
+            }
+            Err(err) => return eprintln!("disk: could not wait for podman rm {container}: {err}"),
+        }
+    }
+}
+
+/// The install container name is unique per run because two disk builds can share one image store. The process ID cannot tell two runs apart because the program is process 1 in each plugin container.
+fn container() -> &'static str {
+    static NAME: OnceLock<String> = OnceLock::new();
+    NAME.get_or_init(|| {
+        let id = fs::read_to_string("/proc/sys/kernel/random/uuid")
+            .map(|id| id.trim().to_string())
+            .unwrap_or_else(|_| {
+                let now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default();
+                now.as_nanos().to_string()
+            });
+        format!("buildc-disk-{id}")
+    })
 }
 
 fn report(undone: Result<(), Error>) {
@@ -177,7 +238,7 @@ fn install(
         &format!("containers-storage:{}", request.target_image),
         &format!("oci:{OCI_LAYOUT}"),
     ]))?;
-    let mut bootc = in_target(store);
+    let mut bootc = in_target(store, changes);
     bootc
         .arg("-v")
         .arg(format!("{}:/out", dir.display()))
@@ -256,11 +317,11 @@ fn store_podman(store: &str) -> Command {
 }
 
 // bootc install to-disk documents --privileged, --pid=host and the host /dev as its requirements.
-fn in_target(store: &str) -> Command {
+fn in_target(store: &str, changes: &Changes) -> Command {
     let mut podman = store_podman(store);
     podman
+        .args(["run", "--name", changes.container])
         .args([
-            "run",
             "--rm",
             "--pull=never",
             "--privileged",
@@ -297,7 +358,7 @@ fn render_menu(
     })?;
     let render_root = mount_loader_entries(device, &boot, runner)?;
     let script = format!("test -x {RENDERER} || exit {NO_RENDERER}; exec {RENDERER} {render_root}");
-    let mut render = in_target(store);
+    let mut render = in_target(store, changes);
     render
         .arg("-v")
         .arg(format!("{TARGET_ROOT}:/target"))
@@ -307,7 +368,7 @@ fn render_menu(
     let status = runner.status(&mut render)?;
     match status.code() {
         Some(0) => ui.note(&format!(
-            "wrote a GRUB menu into the disk because the GRUB in {} reads no BLS entries",
+            "wrote the GRUB menu because the GRUB of {} reads no BLS entries",
             request.target_image
         ))?,
         Some(NO_RENDERER) => {}
