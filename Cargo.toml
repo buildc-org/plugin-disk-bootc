@@ -1,6 +1,6 @@
 [package]
 name = "plugin-disk-bootc"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2021"
 rust-version = "1.88"
 publish = false
@@ -8,7 +8,7 @@ description = "The bootc install backend of buildc's disk plugin"
 license = "Apache-2.0"
 
 [dependencies]
-plugin-disk-common = { git = "https://github.com/buildc-org/plugin-disk-common", rev = "f273a5b3cf0033f3149d8f0ac7c14fe6b77b6591" }
+plugin-disk-common = { git = "https://github.com/buildc-org/plugin-disk-common", rev = "e9cd2508415f54eaf52d070d2877028114176f48" }
 
 [lints.clippy]
 allow_attributes = "deny"
