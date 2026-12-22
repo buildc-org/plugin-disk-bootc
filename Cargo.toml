@@ -1,0 +1,34 @@
+[package]
+name = "plugin-disk-bootc"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.88"
+publish = false
+description = "The bootc install backend of buildc's disk plugin"
+license = "Apache-2.0"
+
+[dependencies]
+plugin-disk-common = { git = "https://github.com/buildc-org/plugin-disk-common", rev = "f273a5b3cf0033f3149d8f0ac7c14fe6b77b6591" }
+
+[lints.clippy]
+allow_attributes = "deny"
+allow_attributes_without_reason = "deny"
+cast_possible_truncation = "warn"
+dbg_macro = "deny"
+excessive_nesting = "warn"
+todo = "deny"
+too_many_lines = "warn"
+undocumented_unsafe_blocks = "deny"
+unimplemented = "deny"
+unwrap_used = "deny"
+
+[lints.rust]
+unreachable_pub = "warn"
+
+# A small binary keeps the plugin image small.
+[profile.dist]
+inherits = "release"
+opt-level = "s"
+lto = true
+codegen-units = 1
+strip = true
