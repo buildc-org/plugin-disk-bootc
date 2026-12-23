@@ -1,5 +1,6 @@
 use plugin_disk_common::{Error, Kind, Request, Runner, Ui};
 use std::fs;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::OnceLock;
@@ -32,6 +33,27 @@ impl Changes {
     }
 
     pub(crate) fn undo(&self) {
+        // The partial disk goes first because the cleanup ends at the plugin library's cancel limit.
+        // The open raw file keeps its inode allocated until the loop devices are detached.
+        // No other file can then take its inode number.
+        let raw = match fs::File::open(&self.raw) {
+            Ok(raw) => Some(raw),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+            Err(err) => {
+                eprintln!(
+                    "disk: could not open {} to find its loop devices: {err}",
+                    self.raw.display()
+                );
+                None
+            }
+        };
+        let backing = raw
+            .as_ref()
+            .and_then(|raw| raw.metadata().ok())
+            .map(|raw| (raw.ino(), raw.dev()));
+        for partial in [&self.raw, &self.part] {
+            report_removal(partial, fs::remove_file(partial));
+        }
         match plugin_disk_common::image_store() {
             Ok(store) => {
                 let removal = store_podman(&store)
@@ -65,25 +87,20 @@ impl Changes {
                 boot.display()
             ),
         }
-        if self.raw.exists() {
-            match backing(&self.raw) {
-                Ok(devices) => {
-                    for device in devices {
-                        report(Runner::undo(Command::new("losetup").arg("-d").arg(&device)));
-                    }
-                }
-                Err(err) => eprintln!("disk: {err}"),
+        // bootc can attach a loop device until its container is removed.
+        // The devices are therefore listed only after the removal.
+        if let Some(backing) = backing {
+            for device in attached_to(backing) {
+                report(Runner::undo(Command::new("losetup").arg("-d").arg(&device)));
             }
         }
-        for partial in [&self.raw, &self.part] {
-            report_removal(partial, fs::remove_file(partial));
-        }
+        drop(raw);
         report_removal(Path::new(OCI_LAYOUT), fs::remove_dir_all(OCI_LAYOUT));
     }
 }
 
 /// The container removal waits at most this long. The rest of the undo then finishes inside the plugin library's cancel limit.
-const REMOVAL: Duration = Duration::from_secs(1);
+const REMOVAL: Duration = Duration::from_secs(30);
 
 fn removed_in_time(mut child: Child, container: &str) {
     let started = Instant::now();
@@ -129,27 +146,45 @@ fn report(undone: Result<(), Error>) {
     }
 }
 
-fn backing(file: &Path) -> Result<Vec<String>, String> {
+fn attached_to(backing: (u64, u64)) -> Vec<String> {
     let listed = Command::new("losetup")
-        .arg("-j")
-        .arg(file)
+        .args([
+            "--list",
+            "--noheadings",
+            "--raw",
+            "--output",
+            "NAME,BACK-INO,BACK-MAJ:MIN",
+        ])
         .stdin(Stdio::null())
-        .output()
-        .map_err(|err| format!("losetup -j did not start: {err}"))?;
-    if !listed.status.success() {
-        return Err(format!(
-            "losetup -j {} failed with {}",
-            file.display(),
-            listed.status
-        ));
+        .output();
+    match listed {
+        Ok(listed) if listed.status.success() => {
+            devices(&String::from_utf8_lossy(&listed.stdout), backing)
+        }
+        Ok(listed) => {
+            eprintln!("disk: losetup --list failed with {}, so a loop device of the partial disk may stay", listed.status);
+            Vec::new()
+        }
+        Err(err) => {
+            eprintln!("disk: losetup --list did not start, so a loop device of the partial disk may stay: {err}");
+            Vec::new()
+        }
     }
-    Ok(devices(&String::from_utf8_lossy(&listed.stdout)))
 }
 
-fn devices(listed: &str) -> Vec<String> {
+/// `dev` is a `stat` device number. glibc and musl split it into its major and minor numbers this way.
+fn devices(listed: &str, (inode, dev): (u64, u64)) -> Vec<String> {
+    let major = ((dev >> 32) & 0xffff_f000) | ((dev >> 8) & 0xfff);
+    let minor = ((dev >> 12) & 0xffff_ff00) | (dev & 0xff);
+    let wanted = (inode.to_string(), format!("{major}:{minor}"));
     listed
         .lines()
-        .filter_map(|line| line.split_once(':').map(|(device, _)| device.to_string()))
+        .filter_map(|line| {
+            let mut fields = line.split_whitespace();
+            let device = fields.next()?;
+            let held = (fields.next()?.to_string(), fields.next()?.to_string());
+            (held == wanted).then(|| device.to_string())
+        })
         .collect()
 }
 
@@ -509,9 +544,11 @@ mod tests {
     }
 
     #[test]
-    fn each_loop_device_that_losetup_lists_is_detached() {
-        let listed = "/dev/loop0: []: (/repo/out/web/disk.raw.part)\n/dev/loop3: [64769]:12 (/repo/out/web/disk.raw.part)\n";
-        assert_eq!(devices(listed), ["/dev/loop0", "/dev/loop3"]);
+    fn only_a_loop_device_backed_by_the_raw_file_is_detached() {
+        let dev = (8 << 8) | 3;
+        let listed =
+            "/dev/loop0 1234 8:3\n/dev/loop1 1234 0:54\n/dev/loop2 99 8:3\n/dev/loop3 1234 8:3\n";
+        assert_eq!(devices(listed, (1234, dev)), ["/dev/loop0", "/dev/loop3"]);
     }
 
     #[test]
